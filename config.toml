@@ -1,0 +1,58 @@
+# ===================================================================
+# Archivo de Configuración Principal para el Depurador LaTeX con IA
+# ===================================================================
+# Este archivo ha sido unificado para evitar errores de duplicados, 
+# pero manteniendo todas las opciones para uso futuro.
+
+# --- PARÁMETROS GENERALES DEL DEPURADOR ---
+[general]
+# Ruta al archivo .tex principal, relativa a la raíz del proyecto.
+archivo_principal = "ErroresPrueba.tex"
+# Comando del compilador de LaTeX a utilizar.
+compilador = "pdflatex"
+# Número de veces que el compilador se ejecutará en cada ciclo.
+intentos_de_compilacion = 2
+# Máximo número de ciclos de corrección.
+max_iteraciones = 5
+# Tamaño máximo en caracteres de los logs que se enviarán a la IA.
+max_log_size = 3000
+
+# --- SELECCIÓN DEL PROVEEDOR DE IA ---
+[seleccion_ia]
+# Modo: "automatico" o el nombre de un proveedor ("gemini", "openai", etc.)
+modo = "automatico"
+# Orden de prioridad para el modo automático.
+orden_automatico = ["gemini", "openai", "anthropic"]
+# Umbral de confianza para ciertas estrategias (uso futuro).
+umbral_confianza = 0.8
+# Modo agresivo (uso futuro).
+modo_agresivo = false
+
+# --- LÍMITES DE USO DE LA IA ---
+[limites]
+# Límite global de llamadas a la IA por ejecución.
+global = 10
+max_correcciones_por_archivo = 5
+max_cambios_por_iteracion = 5
+max_llamadas_globales =10
+
+# --- CONFIGURACIÓN DE PROVEEDORES ---
+[proveedores]
+
+  [proveedores.gemini]
+  nombre_modelo = "gemini-1.5-flash-latest"
+  clave_secreto = "GEMINI_API_KEY"
+  metodos_Elegidos = ["holistico_avanzado"]
+  Maximosllamados = 5
+
+  [proveedores.openai]
+  nombre_modelo = "gpt-4o"
+  clave_secreto = "OPENAI_API_KEY"
+  metodos_Elegidos = ["holistico"]
+  Maximosllamados = 5
+
+  [proveedores.anthropic]
+  nombre_modelo = "claude-3-opus-20240229"
+  clave_secreto = "ANTHROPIC_API_KEY"
+  metodos_Elegidos = ["holistico"]
+  Maximosllamados = 5

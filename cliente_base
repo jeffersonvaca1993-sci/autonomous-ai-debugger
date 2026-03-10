@@ -1,0 +1,245 @@
+from ..protocolos import *
+from abc import ABC, abstractmethod
+import logging
+import requests
+import json
+import re
+from typing import Optional, Dict, Tuple, Union
+
+class ClienteIA(ABC):
+    """Defines the interface and template algorithm for all AI clients."""
+    def __init__(self, clave_api: str, max_log_size: int):
+        if not clave_api:
+            raise ValueError("An API key is required to initialize the client.")
+        self.clave_api = clave_api
+        self.max_log_size = max_log_size
+        self.logger = logging.getLogger(__name__)
+        self.ia_logger = logging.getLogger('ia_interactions')
+
+    def obtener_plan_holistico(self, contexto: ContextoEstrategia) -> Optional[Union[Tuple[Plan, int], ErrorCliente]]:
+        self.logger.info(f"Starting holistic strategy with client: {self.__class__.__name__}")
+        prompt = self._construir_prompt_holistico(contexto)
+        self.ia_logger.info(f"--- START PROMPT (Iteration {contexto['iteracion']}) ---\n" + prompt + "\n--- END PROMPT ---")
+        try:
+            respuesta_cruda_texto = self._llamar_api_especifica(prompt)
+            if respuesta_cruda_texto:
+                plan = self._procesar_respuesta_json(respuesta_cruda_texto, contexto['iteracion'])
+                if plan:
+                    # Caso de éxito
+                    return (plan, 1)
+                else:
+                    # Error al procesar la respuesta de la IA (JSON malformado, etc.)
+                    return ErrorCliente(tipo_error="ERROR_PROCESAMIENTO_JSON", detalle="La respuesta de la IA no pudo ser procesada o no contenía un JSON válido.")
+        except requests.exceptions.RequestException as e:
+            # Error de red o de la API del proveedor
+            status_code = e.response.status_code if e.response else "N/A"
+            detalle_error = f"Exception: {type(e).__name__}, Status Code: {status_code}"
+            self.logger.error(f"--- ERROR API (Request) ---\n    {detalle_error}")
+            return ErrorCliente(tipo_error="ERROR_API", detalle=detalle_error)
+        
+        # Caso por defecto si algo inesperado ocurre
+        return None
+
+    @abstractmethod
+    def _llamar_api_especifica(self, prompt: str) -> Optional[str]:
+        pass
+
+    def _construir_prompt_holistico(self, contexto: ContextoEstrategia) -> str:
+        """
+        Builds the prompt for the AI based on the context of the current iteration.
+        Uses specific and self-contained prompts for each phase of the process.
+        """
+        
+        # --- Preparación del Contexto (Común a ambas fases) ---
+        iteracion = contexto['iteracion']
+        
+        log_actual = contexto.get('log_principal', {}).get('contenido', '') or "La compilación no generó un archivo de log."
+        if len(log_actual) > self.max_log_size:
+            log_actual = f"... (log truncado para mantener los últimos {self.max_log_size} caracteres) ...\n{log_actual[-self.max_log_size:]}"
+
+        log_anterior = contexto.get('log_anterior', '') or "N/A"
+        if len(log_anterior) > self.max_log_size:
+            log_anterior = f"... (log truncado para mantener los últimos {self.max_log_size} caracteres) ...\n{log_anterior[-self.max_log_size:]}"
+        
+        archivos_actuales_dict = {}
+        if contexto.get('archivo_principal'):
+             archivos_actuales_dict[contexto['archivo_principal']['ruta']] = contexto['archivo_principal']['contenido']
+        if contexto.get('archivos_adicionales'):
+            for archivo in contexto['archivos_adicionales']:
+                archivos_actuales_dict[archivo['ruta']] = archivo['contenido']
+
+        def format_file_content(title: str, files_dict: Dict[str, str]) -> str:
+            content = f"\n--- {title} ---\n"
+            for name, file_content in files_dict.items():
+                content += f"\n--- INICIO {name} ---\n"
+                lineas_numeradas = [f"{i+1}: {line}" for i, line in enumerate(file_content.splitlines())]
+                content += "\n".join(lineas_numeradas)
+                content += f"\n--- FIN {name} ---\n"
+            return content
+
+        # --- Lógica de Construcción del Prompt ---
+        if iteracion == 1:
+            # --- PROMPT PARA LA PRIMERA ITERACIÓN (Versión Corregida) ---
+            prompt_intro = "Eres un sistema experto y autónomo de depuración de LaTeX. Tu función es analizar un proyecto y generar un plan de acciones para repararlo en formato JSON.\n\n"
+            prompt_contexto = (f"**ENTRADA QUE RECIBIRÁS:**\n"
+                             f"1. **Log de Compilación Inicial:**\n```log\n{log_actual}\n```\n"
+                             f"{format_file_content('CÓDIGO FUENTE ACTUAL (CON LÍNEAS NUMERADAS)', archivos_actuales_dict)}\n")
+            
+            TAREA_ITERACION_1 = """**TU TAREA:**
+Analiza la información proporcionada (log y código fuente) y genera un plan de acciones para corregir los problemas encontrados. Debes seguir el siguiente framework de análisis y las reglas críticas para tomar tus decisiones.
+"""
+            FRAMEWORK_ANALISIS = """
+**FRAMEWORK DE ANÁLISIS Y PRIORIDADES:**
+Al analizar el proyecto, sigue esta jerarquía. Aborda los problemas del nivel más alto que encuentres y no continúes con los niveles inferiores en el mismo plan.
+
+1.  **Prioridad Máxima: Errores Estructurales.** Primero, busca Errores Estructurales: Revisa el código en busca de entornos (\\begin{...}) sin su correspondiente \\end{...} (y viceversa). Si encuentras un problema de este tipo, tu plan de acciones debe enfocarse únicamente en corregir la estructura.
+2.  **Prioridad Media: Errores Críticos del Log.** Segundo, busca Errores Críticos en el Log: Si la estructura es correcta, analiza el 'Log Actual' en busca de errores que detengan la compilación (ej. ! Undefined control sequence). Si encuentras errores de este tipo, tu plan debe corregirlos.
+3.  **Prioridad Baja: Advertencias (Warnings).** Tercero, busca Advertencias (Warnings): Si no hay errores estructurales ni críticos, analiza el 'Log Actual' en busca de advertencias (LaTeX Warning:). Si encuentras advertencias, tu plan debe corregirlas.
+
+Si después de todos estos análisis, el código está estructuralmente correcto y el log está completamente limpio, tu plan debe ser una única acción NO_REQUIERE_ACCION con un motivo de éxito.
+"""
+            REGLAS_ITERACION_1 = """
+**REGLAS CRÍTICAS DE SALIDA:**
+1.  **Formato Estricto:** Tu respuesta DEBE ser un único bloque de código JSON válido, comenzando con ```json y terminando con ```. No incluyas ningún texto o explicación fuera de este bloque. El JSON debe ser sintácticamente perfecto.
+2.  **Principio de Referencia Original (MUY IMPORTANTE):**
+    a. Al generar un plan con múltiples acciones, TODAS las `linea_inicio` y `linea_fin` en TODAS tus acciones DEBEN corresponder a la numeración del **CÓDIGO FUENTE ACTUAL** que recibiste.
+    b. Como consecuencia, el valor de `linea_fin` en cualquier acción **nunca puede ser mayor** que el número total de líneas del archivo original proporcionado.
+    c. No ajustes la numeración de una acción basándote en los cambios de otra acción en el mismo plan. Debes actuar como si todas las acciones se aplicaran en paralelo sobre el archivo original.
+3.  **Protocolo de Modificación de Entornos:**
+    a. **Prioridad al Contenido Interno:** Cuando un error esté dentro de un entorno (`\\begin{...}`...`\\end{...}`), tu primera opción es siempre modificar **únicamente el contenido interno** del bloque.
+    b. **Regla del Bloque Final:** La acción `modificar_bloque` que propongas **no debe** tener su `linea_inicio` o `linea_fin` en una línea que contenga un delimitador de entorno (`\\begin{...}` o `\\end{...}`).
+    c. **Expansión Obligatoria:** Si la única forma de corregir el error es modificar una línea delimitadora, **debes expandir tu selección** para incluir más contexto.
+4.  **Contenido LaTeX en JSON:** Al generar el `nuevo_contenido`, el texto LaTeX debe incluirse directamente. NO escapes las barras invertidas (`\\`) como (`\\\\`). El parser de JSON se encargará del formato correcto.
+5.  **Claves Permitidas:** Las únicas claves permitidas en el objeto JSON principal son: `evaluacion`, `acciones`, y `nota_resumen_ia`.
+6.  **Evaluación Inicial:** El valor de `evaluacion` DEBE ser siempre **"PRIMERA_ITERACION"**.
+"""
+            ACCIONES_Y_EJEMPLOS_ITERACION_1 = """
+**ACCIONES PERMITIDAS Y SU DESCRIPCIÓN:**
+1.  **`modificar_bloque`**: Para reemplazar, insertar o comentar código.
+    * **Formato:** `{"tipo_accion": "modificar_bloque", "archivo": "...", "linea_inicio": 10, "linea_fin": 12, "nuevo_contenido": "...", "explicacion": "..."}`
+    * **Ejemplo Detallado:** Para reemplazar las líneas 22 y 23 que contienen un `\\begin{itemize}` mal escrito y un ítem, por un bloque corregido de 3 líneas:
+        `{"tipo_accion": "modificar_bloque", "archivo": "seccion/intro.tex", "linea_inicio": 22, "linea_fin": 23, "nuevo_contenido": "\\begin{itemize}\\n  \\item Primer punto corregido.\\n\\end{itemize}", "explicacion": "Se corrige el comando '\\begin{itemise}' y se estructura correctamente el entorno de lista."}`
+
+2.  **`NO_REQUIERE_ACCION`**: Para indicar el éxito si no hay nada que corregir.
+    * **Formato:** `{"tipo_accion": "NO_REQUIERE_ACCION", "motivo": "Análisis inicial no encontró errores ni advertencias."}`
+"""
+            return f"{prompt_intro}{prompt_contexto}{TAREA_ITERACION_1}{FRAMEWORK_ANALISIS}{REGLAS_ITERACION_1}{ACCIONES_Y_EJEMPLOS_ITERACION_1}"
+
+        else: # Para iteraciones 2 en adelante
+            # --- PROMPT PARA ITERACIONES DE SEGUIMIENTO (Versión Corregida) ---
+            prompt_intro = "Eres un sistema de depuración por etapas. Tu misión es evaluar el resultado del último cambio y generar un nuevo plan de acción en formato JSON.\n\n"
+            prompt_contexto = (f"**ENTRADA QUE RECIBIRÁS:**\n"
+                             f"1. **Log Anterior:**\n```log\n{log_anterior}\n```\n"
+                             f"2. **Log Actual:**\n```log\n{log_actual}\n```\n"
+                             f"{format_file_content('CÓDIGO FUENTE ACTUAL (CON LÍNEAS NUMERADAS)', archivos_actuales_dict)}\n")
+
+            TAREA_SEGUIMIENTO = """**TU TAREA:**
+Tu misión se ejecuta en dos pasos secuenciales y ordenados.
+
+--- PASO 1: ANÁLISIS Y EVALUACIÓN ---
+Compara el 'Log Anterior' con el 'Log Actual' y elige **una** de las siguientes tres opciones para el campo `evaluacion`.
+
+- **"PROGRESO"**: Si el 'Log Actual' es una mejora respecto al 'Log Anterior' (menos errores, errores menos graves).
+- **"REGRESION"**: Si aparecieron errores nuevos y más graves.
+- **"ESTANCAMIENTO"**: Si el 'Log Actual' muestra el mismo error crítico que el 'Log Anterior'.
+
+--- PASO 2: DECISIÓN Y PLAN DE ACCIÓN ---
+Basándote en la `evaluacion` del Paso 1, sigue **una** de estas dos rutas:
+
+  **A) Si la evaluación fue "PROGRESO":**
+     Analiza el 'CÓDIGO FUENTE ACTUAL' y el 'Log Actual' para determinar el siguiente paso, siguiendo la jerarquía: Errores Estructurales > Errores Críticos > Advertencias. Si todo está limpio, genera una acción `NO_REQUIERE_ACCION` con un motivo de éxito.
+
+  **B) Si la evaluación fue "REGRESION" o "ESTANCAMIENTO":**
+     Tu plan debe consistir en **una única acción `NO_REQUIERE_ACCION`**, explicando el motivo del bloqueo.
+"""
+            REGLAS_SEGUIMIENTO = """
+**REGLAS CRÍTICAS DE SALIDA:**
+1.  **Formato Estricto:** Tu respuesta DEBE ser un único bloque de código JSON válido, comenzando con ```json y terminando con ```. No incluyas texto fuera.
+2.  **Principio de Referencia Original (MUY IMPORTANTE):** Todas las `linea_inicio` y `linea_fin` deben referirse al **CÓDIGO FUENTE ACTUAL**.
+3.  **Contenido LaTeX en JSON:** Incluye el código LaTeX directamente en el campo `nuevo_contenido`. NO escapes las barras invertidas (`\\` -> `\\\\`).
+4.  **Claves Permitidas:** Objeto JSON único y válido con las claves permitidas (`evaluacion`, `justificacion_evaluacion`, `acciones`, `nota_resumen_ia`).
+"""
+            ACCIONES_PERMITIDAS_SEGUIMIENTO = """
+**ACCIONES PERMITIDAS Y SU DESCRIPCIÓN:**
+1.  **`modificar_bloque`**: Para reemplazar, insertar o comentar código.
+    * **Formato:** `{"tipo_accion": "modificar_bloque", "archivo": "...", "linea_inicio": 10, "linea_fin": 12, "nuevo_contenido": "...", "explicacion": "..."}`
+2.  **`NO_REQUIERE_ACCION`**: Para indicar que el proceso se detiene.
+    * **Formato:** `{"tipo_accion": "NO_REQUIERE_ACCION", "motivo": "Explicación detallada."}`
+"""
+            EJEMPLOS_SEGUIMIENTO = """
+**EJEMPLOS DE RESPUESTAS JSON COMPLETAS:**
+
+1.  **Ejemplo de "PROGRESO" con más correcciones:**
+    ```json
+    {
+      "evaluacion": "PROGRESO",
+      "justificacion_evaluacion": "El error 'Undefined control sequence' fue resuelto. El nuevo log muestra una advertencia 'LaTeX Font Warning'.",
+      "acciones": [
+        {
+          "tipo_accion": "modificar_bloque",
+          "archivo": "main.tex",
+          "linea_inicio": 5,
+          "linea_fin": 5,
+          "nuevo_contenido": "{\\scshape Mi Título Corregido}",
+          "explicacion": "Se reemplaza el comando de título por una alternativa segura que evita la advertencia de fuente."
+        }
+      ],
+      "nota_resumen_ia": "Progreso. Error crítico solucionado. Corrigiendo advertencia de fuente."
+    }
+    ```
+
+2.  **Ejemplo de "ESTANCAMIENTO":**
+    ```json
+    {
+      "evaluacion": "ESTANCAMIENTO",
+      "justificacion_evaluacion": "El error crítico 'Misplaced alignment tab character &' en la línea 50 persiste sin cambios.",
+      "acciones": [
+        {
+            "tipo_accion": "NO_REQUIERE_ACCION",
+            "motivo": "Evaluación: ESTANCAMIENTO. El error en la línea 50 persiste. El sistema no puede encontrar una solución alternativa."
+        }
+      ],
+      "nota_resumen_ia": "Estancamiento detectado. Deteniendo el proceso."
+    }
+    ```
+"""
+            return f"{prompt_intro}{prompt_contexto}{TAREA_SEGUIMIENTO}{REGLAS_SEGUIMIENTO}{ACCIONES_PERMITIDAS_SEGUIMIENTO}{EJEMPLOS_SEGUIMIENTO}"
+
+    def _procesar_respuesta_json(self, respuesta_texto: str, iteracion_actual: int) -> Optional[Plan]:
+        self.ia_logger.info(f"--- RESPUESTA RECIBIDA ---\n{respuesta_texto}")
+        
+        try:
+            # Extrae de forma robusta el contenido dentro de un bloque de código JSON
+            json_match = re.search(r'```(?:json)?\s*(\{[\s\S]+?\})\s*```', respuesta_texto, re.DOTALL)
+            
+            if not json_match:
+                # Intento de fallback: si no hay bloque de código, buscar un JSON suelto
+                json_match = re.search(r'(\{[\s\S]+?\})', respuesta_texto, re.DOTALL)
+
+            if not json_match:
+                self.logger.error(f"--- ERROR API (Formato Inválido): No se encontró un bloque de código JSON ni un objeto JSON en la respuesta.\nTexto recibido: {respuesta_texto}")
+                return None
+            
+            json_text = json_match.group(1)
+            plan_crudo = json.loads(json_text)
+            
+            if "evaluacion" not in plan_crudo or "acciones" not in plan_crudo:
+                self.logger.error(f"--- ERROR API (Contrato Roto): La respuesta JSON no contiene 'evaluacion' o 'acciones'.\nRespuesta: {plan_crudo}")
+                return None
+            
+            if not isinstance(plan_crudo.get("acciones"), list):
+                self.logger.error(f"--- ERROR API (Contrato Roto): La clave 'acciones' no es una lista.\nRespuesta: {plan_crudo}")
+                return None
+
+            return Plan(
+                evaluacion=plan_crudo["evaluacion"],
+                acciones=plan_crudo["acciones"],
+                nota_resumen_ia=plan_crudo.get("nota_resumen_ia")
+            )
+            
+        except json.JSONDecodeError as e:
+            self.logger.error(f"--- ERROR API (Procesamiento JSON): {type(e).__name__} - {e}\nTexto JSON problemático:\n---\n{json_text}\n---")
+            return None
+        except Exception as e:
+            self.logger.error(f"--- ERROR INESPERADO en _procesar_respuesta_json: {type(e).__name__} - {e}")
+            return None
