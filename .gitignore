@@ -1,0 +1,24 @@
+# Secrets
+secrets.toml
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venc/
+.venv/
+env/
+.env/
+
+# Logs and reports
+logs_y_reportes/
+*.log
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Project specific
+proyecto_latex/output/
